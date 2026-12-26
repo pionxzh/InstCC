@@ -26,9 +26,9 @@ type guiThread struct {
 	rect                                      [4]int32
 }
 type focus struct {
-	window, control       uintptr
-	pid                   uint32
-	code, edit, plainEdit bool
+	window, control            uintptr
+	pid                        uint32
+	code, edit, plainEdit, web bool
 }
 
 func pidOf(hwnd uintptr) uint32 {
@@ -74,6 +74,7 @@ func (f *focus) check() error {
 		return blocked
 	}
 	name := strings.ToLower(windows.UTF16ToString(buf))
+	f.web = webClass(name)
 	if strings.HasPrefix(name, "edit") || strings.HasPrefix(name, "richedit") {
 		f.edit = name == "edit" || strings.HasPrefix(name, "richedit")
 		if name == "edit" {
@@ -89,6 +90,22 @@ func (f *focus) check() error {
 		return blocked
 	}
 	return nil
+}
+
+// webClass matches Chromium, including Electron and WebView2, and Firefox.
+func webClass(name string) bool {
+	return strings.HasPrefix(name, "chrome_") || name == "mozillawindowclass"
+}
+
+// settle is how long to wait between the copy and the paste. Some web editors
+// track the selection themselves and update it on a timer after Ctrl+A. A paste
+// before that goes to the old caret position and leaves the original text in
+// place. Bilibili's comment box takes 20 ms.
+func (f focus) settle(whole bool) time.Duration {
+	if f.web && !f.code && whole {
+		return 60 * time.Millisecond
+	}
+	return 0
 }
 
 func keyDown(vk uintptr) bool {
@@ -304,6 +321,7 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 			return err
 		}
 	}
+	copied := time.Now()
 	if result.emptySelection || result.text == "" {
 		return errors.New("沒有可轉換的文字")
 	}
@@ -326,6 +344,8 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 		return err
 	}
 	defer paste.free()
+	// Focus and clipboard are checked again after the wait.
+	time.Sleep(f.settle(whole) - time.Since(copied))
 	err = withClipboard(hwnd, func() error {
 		if !f.valid() {
 			return errFocus

@@ -3,8 +3,6 @@ package main
 import (
 	"errors"
 	"strings"
-
-	"github.com/longbridgeapp/opencc"
 )
 
 type direction int
@@ -14,14 +12,20 @@ const (
 	traditional direction = 2
 )
 
-type converter struct{ toSimple, toTraditional *opencc.OpenCC }
+type converter struct{ toSimple, toTraditional pipeline }
 
 func newConverter() (*converter, error) {
-	s, err := opencc.New("tw2s")
+	s, err := newPipeline(
+		[]string{"TWVariantsRevPhrases", "TWVariantsRev"},
+		[]string{"TSPhrases", "TSCharacters"},
+	)
 	if err != nil {
 		return nil, err
 	}
-	t, err := opencc.New("s2tw")
+	t, err := newPipeline(
+		[]string{"STPhrases", "STCharacters"},
+		[]string{"TWVariants"},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -43,8 +47,8 @@ func (c *converter) convert(text string, dir direction) (string, error) {
 			i = len(text)
 		}
 		if i > 0 {
-			line, err := dict.Convert(text[:i])
-			if err != nil || line == "" || strings.ContainsAny(line, "\r\n\x00") {
+			line := dict.convert(text[:i])
+			if line == "" || strings.ContainsAny(line, "\r\n\x00") {
 				return "", errors.New("無法安全轉換這段文字")
 			}
 			out.WriteString(line)

@@ -122,6 +122,13 @@ func menu(hwnd uintptr) {
 	add := user.NewProc("AppendMenuW")
 	add.Call(m, 1, 0, uintptr(unsafe.Pointer(wide("InstCC　繁簡轉換"))))
 	add.Call(m, 0, 1, uintptr(unsafe.Pointer(wide("快捷鍵說明"))))
+	startup, startupErr := newStartupEntry()
+	starts := startupErr == nil && startup.enabled()
+	flags := uintptr(0)
+	if starts {
+		flags = 8 // MF_CHECKED
+	}
+	add.Call(m, flags, 3, uintptr(unsafe.Pointer(wide("開機時自動啟動"))))
 	add.Call(m, 0x800, 0, 0)
 	add.Call(m, 0, 2, uintptr(unsafe.Pointer(wide("結束 InstCC"))))
 	user.NewProc("SetForegroundWindow").Call(hwnd)
@@ -132,6 +139,13 @@ func menu(hwnd uintptr) {
 		windows.MessageBox(windows.HWND(hwnd), wide(help), wide("InstCC"), 0x40)
 	case 2:
 		post.Call(hwnd, wmClose, 0, 0)
+	case 3:
+		if startupErr == nil {
+			startupErr = startup.set(!starts)
+		}
+		if startupErr != nil {
+			warn(fmt.Errorf("無法變更開機啟動設定：%w", startupErr))
+		}
 	}
 }
 

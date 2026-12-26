@@ -65,25 +65,3 @@ func TestReversals(t *testing.T) {
 		})
 	}
 }
-func TestPasteScope(t *testing.T) {
-	for _, tc := range []struct {
-		direct, whole bool
-		want          string
-	}{
-		{false, false, "V"}, {false, true, "V"}, {true, false, "V"}, {true, true, "AV"},
-	} {
-		if got := pasteKeys(tc.direct, tc.whole); got != tc.want {
-			t.Errorf("pasteKeys(%t,%t)=%s", tc.direct, tc.whole, got)
-		}
-	}
-}
-func TestTelegramPlainLine(t *testing.T) {
-	if !plainLine("這是測試 🦊") {
-		t.Error("plain text rejected")
-	}
-	for _, v := range []string{"", "換\n行", "換\r\n行", "a\u2028b", "a\u2029b", "x\ufffcy", "x\x00y", "\ufffd"} {
-		if plainLine(v) {
-			t.Errorf("expected clipboard path for %q", v)
-		}
-	}
-}

@@ -48,7 +48,7 @@ func TestEditorMetadata(t *testing.T) {
 
 // Exercise allocations without replacing the interactive user's clipboard.
 func TestPasteAllocation(t *testing.T) {
-	s, err := replacement("第一行\n\n測試😀\r\n")
+	s, err := replacement("第一行\n\n測試😀\r\n", styledText{})
 	if err != nil {
 		t.Fatal(err)
 	}

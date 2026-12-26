@@ -2,11 +2,9 @@ package main
 
 import (
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
-	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -22,26 +20,20 @@ const (
 	protected
 )
 
-type fieldSelection struct {
-	mode selection
-	text string
-}
-
 // A UIA provider can stall. Confine all COM pointers to a single MTA worker
 // and never queue a stale selection request behind a blocked one.
 type selectionRequest struct {
-	pid      uint32
-	telegram bool
-	reply    chan fieldSelection
+	pid   uint32
+	reply chan selection
 }
 
 var queries = make(chan selectionRequest)
 var startAutomation = sync.OnceFunc(func() { go automationWorker() })
 
-func (f focus) selection() fieldSelection {
+func (f focus) selection() selection {
 	// VS Code provides precise clipboard metadata.
 	if f.code {
-		return fieldSelection{}
+		return unknown
 	}
 	if f.edit {
 		var left, right uint32
@@ -49,25 +41,25 @@ func (f focus) selection() fieldSelection {
 			uintptr(unsafe.Pointer(&left)), uintptr(unsafe.Pointer(&right)), 2, 30, 0)
 		if ok != 0 {
 			if left == right {
-				return fieldSelection{mode: caret}
+				return caret
 			}
-			return fieldSelection{mode: selected}
+			return selected
 		}
 	}
 	startAutomation()
 	timeout := time.NewTimer(55 * time.Millisecond)
 	defer timeout.Stop()
-	q := selectionRequest{f.pid, f.telegram, make(chan fieldSelection, 1)}
+	q := selectionRequest{f.pid, make(chan selection, 1)}
 	select {
 	case queries <- q:
 	case <-timeout.C:
-		return fieldSelection{}
+		return unknown
 	}
 	select {
 	case s := <-q.reply:
 		return s
 	case <-timeout.C:
-		return fieldSelection{}
+		return unknown
 	}
 }
 
@@ -120,16 +112,14 @@ func automationWorker() {
 	}
 	for q := range queries {
 		if api == nil {
-			q.reply <- fieldSelection{}
+			q.reply <- unknown
 			continue
 		}
-		var result fieldSelection
-		result.mode = api.focusedSelection(q.pid, q.telegram, &result.text)
-		q.reply <- result
+		q.reply <- api.focusedSelection(q.pid)
 	}
 }
 
-func (api *comObject) focusedSelection(pid uint32, telegram bool, text *string) selection {
+func (api *comObject) focusedSelection(pid uint32) selection {
 	elem := api.object(8) // GetFocusedElement
 	if elem == nil {
 		return unknown
@@ -138,12 +128,10 @@ func (api *comObject) focusedSelection(pid uint32, telegram bool, text *string) 
 	if uint32(elem.number(20)) != pid {
 		return unknown
 	}
-	password := elem.number(35)
-	if password == 1 {
+	if elem.number(35) == 1 {
 		return protected
 	}
-	controlType := elem.number(21)
-	switch controlType {
+	switch elem.number(21) {
 	case 50004, 50030: // Edit, Document
 	default:
 		return unknown
@@ -175,48 +163,8 @@ func (api *comObject) focusedSelection(pid uint32, telegram bool, text *string) 
 	if int32(hr) < 0 {
 		return unknown
 	}
-	if telegram && password == 0 && controlType == 50004 {
-		if cmp == 0 {
-			if doc := pattern.object(7); doc != nil {
-				defer doc.release()
-				*text = doc.plainText()
-			}
-		} else {
-			*text = r.plainText()
-		}
-	}
 	if cmp == 0 {
 		return caret
 	}
 	return selected
-}
-
-var (
-	oleAut     = windows.NewLazySystemDLL("oleaut32.dll")
-	bstrLength = oleAut.NewProc("SysStringLen")
-	freeBSTR   = oleAut.NewProc("SysFreeString")
-)
-
-// GetText(-1) returns the entire range. Use regular copying if Qt exposes
-// paragraph markers, embedded objects or an invalid UTF-16 sequence.
-func (r *comObject) plainText() string {
-	var data *uint16
-	hr, _, _ := syscall.SyscallN(r.method(12), uintptr(unsafe.Pointer(r)), 0xffffffff, uintptr(unsafe.Pointer(&data)))
-	if int32(hr) < 0 || data == nil {
-		return ""
-	}
-	defer freeBSTR.Call(uintptr(unsafe.Pointer(data)))
-	n, _, _ := bstrLength.Call(uintptr(unsafe.Pointer(data)))
-	if n == 0 || n > maxText/2 {
-		return ""
-	}
-	s := string(utf16.Decode(unsafe.Slice(data, n)))
-	if !plainLine(s) {
-		return ""
-	}
-	return s
-}
-
-func plainLine(s string) bool {
-	return s != "" && !strings.ContainsAny(s, "\x00\ufffc\ufffd\u2028\u2029\r\n")
 }

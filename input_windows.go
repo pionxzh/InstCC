@@ -26,9 +26,9 @@ type guiThread struct {
 	rect                                      [4]int32
 }
 type focus struct {
-	window, control                 uintptr
-	pid                             uint32
-	code, edit, telegram, plainEdit bool
+	window, control       uintptr
+	pid                   uint32
+	code, edit, plainEdit bool
 }
 
 func pidOf(hwnd uintptr) uint32 {
@@ -65,8 +65,6 @@ func (f *focus) check() error {
 	}
 	app := strings.ToLower(filepath.Base(windows.UTF16ToString(buf)))
 	switch app {
-	case "telegram.exe":
-		f.telegram = true
 	case "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "conhost.exe", "wezterm-gui.exe", "mintty.exe", "alacritty.exe", "1password.exe", "keepass.exe", "keepassxc.exe", "bitwarden.exe", "credentialuibroker.exe", "logonui.exe":
 		return blocked
 	case "code.exe", "code - insiders.exe", "cursor.exe", "vscodium.exe", "windsurf.exe":
@@ -249,8 +247,7 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 	if f.plainEdit {
 		return c.convertEdit(f, dir)
 	}
-	field := f.selection()
-	mode := field.mode
+	mode := f.selection()
 	if *debug {
 		trace(fmt.Sprintf("selection=%d after %v", mode, time.Since(started)))
 	}
@@ -296,15 +293,9 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 		}
 	}()
 	whole := mode == caret
-	direct := field.text != ""
-	result := copyResult{text: field.text}
-	if !direct {
-		result, err = f.copyText(hwnd, &seq, whole, mode == unknown)
-		if err != nil {
-			return err
-		}
-	} else {
-		trace("direct text")
+	result, err := f.copyText(hwnd, &seq, whole, mode == unknown)
+	if err != nil {
+		return err
 	}
 	if mode == unknown && (result.emptySelection || result.text == "") {
 		whole = true
@@ -322,7 +313,7 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 	}
 	if err == nil && out == result.text {
 		trace("unchanged")
-		if whole && !direct {
+		if whole {
 			return f.collapse(seq)
 		}
 		return nil
@@ -330,14 +321,11 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 	if err != nil {
 		return err
 	}
-	paste, err := replacement(out)
+	paste, err := replacement(out, c.convertStyled(result.styled, dir))
 	if err != nil {
 		return err
 	}
 	defer paste.free()
-	if direct && f.selection() != field {
-		return errFocus
-	}
 	err = withClipboard(hwnd, func() error {
 		if !f.valid() {
 			return errFocus
@@ -361,7 +349,7 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 		seq = first
 		return errChanged
 	}
-	if err = f.chord(pasteKeys(direct, whole), seq); err != nil {
+	if err = f.chord("V", seq); err != nil {
 		return err
 	}
 	if *debug {
@@ -372,12 +360,4 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 		trace(fmt.Sprintf("paste wait complete after %v", time.Since(started)))
 	}
 	return nil
-}
-
-func pasteKeys(direct, whole bool) string {
-	// Ctrl+A is necessary only if the earlier copy didn't already select all.
-	if direct && whole {
-		return "AV"
-	}
-	return "V"
 }

@@ -180,10 +180,11 @@ func (s snapshot) install() error {
 	return err
 }
 
-// Delay CF_UNICODETEXT until Windows asks for the paste. The window thread
-// services WM_RENDERFORMAT while the worker owns the rest of the transaction.
+// Delay the format that the target reads last until Windows asks for it, which
+// shows that the paste is done. The window thread services WM_RENDERFORMAT
+// while the worker owns the rest of the transaction.
 type delivery struct {
-	text block
+	last block
 	read chan uint32
 }
 
@@ -198,25 +199,25 @@ func (d *delivery) close() {
 	if render.pending == d {
 		render.pending = nil
 	}
-	if d.text.handle != 0 {
-		globalFree.Call(d.text.handle)
-		d.text.handle = 0
+	if d.last.handle != 0 {
+		globalFree.Call(d.last.handle)
+		d.last.handle = 0
 	}
 }
 
-// Caller has opened the clipboard. Offer an exclusion marker immediately,
-// but make the text available only when the recipient requests it.
+// Caller has opened the clipboard. Offer everything immediately except the
+// first block, which is available only when the recipient requests it.
 func (d *delivery) offer(s snapshot) error {
 	if ok, _, _ := emptyClipboard.Call(); ok == 0 {
 		return errors.New("無法更新剪貼簿")
 	}
 	render.Lock()
 	defer render.Unlock()
-	d.text = s[0]
+	d.last = s[0]
 	s[0].handle = 0
 	render.pending = d
-	setData.Call(unicodeText, 0)
-	if ok, _, _ := user.NewProc("IsClipboardFormatAvailable").Call(unicodeText); ok == 0 {
+	setData.Call(d.last.format, 0)
+	if ok, _, _ := user.NewProc("IsClipboardFormatAvailable").Call(d.last.format); ok == 0 {
 		return errors.New("無法提供貼上文字")
 	}
 	for i := 1; i < len(s); i++ {
@@ -227,19 +228,19 @@ func (d *delivery) offer(s snapshot) error {
 	return nil
 }
 
-func renderText(hwnd uintptr) {
+func renderLast(hwnd, format uintptr) {
 	render.Lock()
 	defer render.Unlock()
 	d := render.pending
-	if d == nil || d.text.handle == 0 {
+	if d == nil || d.last.handle == 0 || d.last.format != format {
 		return
 	}
 	if owner, _, _ := getOwner.Call(); owner != hwnd {
 		return
 	}
 	reader, _, _ := user.NewProc("GetOpenClipboardWindow").Call()
-	if ok, _, _ := setData.Call(unicodeText, d.text.handle); ok != 0 {
-		d.text.handle = 0
+	if ok, _, _ := setData.Call(format, d.last.handle); ok != 0 {
+		d.last.handle = 0
 		d.read <- pidOf(reader)
 	}
 }
@@ -264,12 +265,28 @@ func utfBytes(text string) []byte {
 	units := utf16.Encode([]rune(text))
 	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(units))), 2*len(units))
 }
-func replacement(text string) (snapshot, error) {
+
+// replacement puts the format that the target reads last first.
+func replacement(text string, styled styledText) (snapshot, error) {
 	b, err := clone(unicodeText, utfBytes(forClipboard(text)+"\x00"))
 	if err != nil {
 		return nil, err
 	}
 	s := snapshot{b}
+	if len(styled.tags) > 0 {
+		tags, err := clone(styledTagsFormat, styled.tags)
+		if err != nil {
+			s.free()
+			return nil, err
+		}
+		s = snapshot{tags, b}
+		body, err := clone(styledTextFormat, []byte(styled.text))
+		if err != nil {
+			s.free()
+			return nil, err
+		}
+		s = append(s, body)
+	}
 	// Ask the Windows clipboard service not to retain the temporary paste.
 	id, _, _ := registerFormat.Call(uintptr(unsafe.Pointer(wide("ExcludeClipboardContentFromMonitorProcessing"))))
 	if id != 0 {
@@ -284,6 +301,7 @@ func replacement(text string) (snapshot, error) {
 // metadata flags, never interpret HTML or JSON inside the copied text.
 type copyResult struct {
 	text                     string
+	styled                   styledText
 	emptySelection, multiple bool
 }
 
@@ -326,6 +344,7 @@ func copiedText(hwnd uintptr, target focus, seq *uintptr) (copyResult, error) {
 			trace("empty selection flag")
 			return nil
 		}
+		result.styled = readStyled()
 		return readBlock(unicodeText, maxText, func(data []byte) error {
 			units := unsafe.Slice((*uint16)(unsafe.Pointer(&data[0])), len(data)/2)
 			for i, ch := range units {

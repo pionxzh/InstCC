@@ -152,9 +152,7 @@ func menu(hwnd uintptr) {
 func callback(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	switch msg {
 	case 0x0305: // WM_RENDERFORMAT
-		if w == unicodeText {
-			renderText(hwnd)
-		}
+		renderLast(hwnd, w)
 		return 0
 	case 0x031d: // WM_CLIPBOARDUPDATE
 		select {

@@ -302,10 +302,28 @@ func replacement(text string, styled styledText) (snapshot, error) {
 type copyResult struct {
 	text                     string
 	styled                   styledText
+	editor                   bool // Copied from VS Code, a fork or its editor in a web page.
 	emptySelection, multiple bool
 }
 
+const editorFormat = "vscode-editor-data"
+
+// readEditor looks for the data that the VS Code editor adds to every copy.
+// Browsers and Electron wrap it, together with any other custom formats, in one
+// clipboard format. Caller has opened the clipboard.
+func (c *copyResult) readEditor() {
+	_ = readBlock(clipboardFormat("Chromium Web Custom MIME Data Format"), maxBackup, func(data []byte) error {
+		// Other sites use this format too, so their fields mean nothing here.
+		if bytes.Contains(data, utfBytes(editorFormat)) {
+			c.metadata(data)
+		}
+		return nil
+	})
+	_ = readBlock(clipboardFormat(editorFormat), maxBackup, func(data []byte) error { c.metadata(data); return nil })
+}
+
 func (c *copyResult) metadata(data []byte) {
+	c.editor = true
 	for _, marker := range []struct {
 		s    string
 		flag *bool
@@ -329,14 +347,7 @@ func copiedText(hwnd uintptr, target focus, seq *uintptr) (copyResult, error) {
 			return errChanged
 		}
 		defer func() { *seq = sequence() }()
-		if target.code {
-			for _, name := range []string{"Chromium Web Custom MIME Data Format", "vscode-editor-data"} {
-				id, _, _ := registerFormat.Call(uintptr(unsafe.Pointer(wide(name))))
-				if id != 0 {
-					_ = readBlock(id, maxBackup, func(data []byte) error { result.metadata(data); return nil })
-				}
-			}
-		}
+		result.readEditor()
 		if result.multiple {
 			return errors.New("請只選取一個連續範圍")
 		}

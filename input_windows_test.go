@@ -70,7 +70,7 @@ func TestSettle(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		class  string
-		code   bool
+		editor bool
 		whole  bool
 		wait   bool
 	}{
@@ -80,8 +80,8 @@ func TestSettle(t *testing.T) {
 		{"code editor", "chrome_widgetwin_1", true, true, false},
 		{"Telegram", "qt51517qwindowicon", false, true, false},
 	} {
-		f := focus{web: webClass(tc.class), code: tc.code}
-		if got := f.settle(tc.whole) > 0; got != tc.wait {
+		f := focus{web: webClass(tc.class)}
+		if got := f.settle(tc.whole, tc.editor) > 0; got != tc.wait {
 			t.Errorf("%s: waits = %t, want %t", tc.name, got, tc.wait)
 		}
 	}

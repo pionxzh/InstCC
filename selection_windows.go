@@ -31,7 +31,7 @@ var queries = make(chan selectionRequest)
 var startAutomation = sync.OnceFunc(func() { go automationWorker() })
 
 func (f focus) selection() selection {
-	// VS Code provides precise clipboard metadata.
+	// Known editors identify themselves on copy. Skip the slower query.
 	if f.code {
 		return unknown
 	}

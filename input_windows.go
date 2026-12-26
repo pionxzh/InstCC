@@ -101,8 +101,9 @@ func webClass(name string) bool {
 // track the selection themselves and update it on a timer after Ctrl+A. A paste
 // before that goes to the old caret position and leaves the original text in
 // place. Bilibili's comment box takes 20 ms.
-func (f focus) settle(whole bool) time.Duration {
-	if f.web && !f.code && whole {
+// The VS Code editor needs no wait.
+func (f focus) settle(whole, editor bool) time.Duration {
+	if f.web && whole && !editor {
 		return 60 * time.Millisecond
 	}
 	return 0
@@ -314,7 +315,8 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 	if err != nil {
 		return err
 	}
-	if mode == unknown && (result.emptySelection || result.text == "") {
+	// The editor knows best whether anything was selected.
+	if !whole && (result.emptySelection || mode == unknown && result.text == "") {
 		whole = true
 		result, err = f.copyText(hwnd, &seq, true, false)
 		if err != nil {
@@ -345,7 +347,7 @@ func (c *converter) apply(hwnd uintptr, dir direction, f focus, started time.Tim
 	}
 	defer paste.free()
 	// Focus and clipboard are checked again after the wait.
-	time.Sleep(f.settle(whole) - time.Since(copied))
+	time.Sleep(f.settle(whole, result.editor) - time.Since(copied))
 	err = withClipboard(hwnd, func() error {
 		if !f.valid() {
 			return errFocus

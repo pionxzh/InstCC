@@ -1,0 +1,332 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+var (
+	kernel         = windows.NewLazySystemDLL("kernel32.dll")
+	user           = windows.NewLazySystemDLL("user32.dll")
+	globalAlloc    = kernel.NewProc("GlobalAlloc")
+	globalFree     = kernel.NewProc("GlobalFree")
+	globalLock     = kernel.NewProc("GlobalLock")
+	globalUnlock   = kernel.NewProc("GlobalUnlock")
+	globalSize     = kernel.NewProc("GlobalSize")
+	moveMemory     = kernel.NewProc("RtlMoveMemory")
+	openClipboard  = user.NewProc("OpenClipboard")
+	closeClipboard = user.NewProc("CloseClipboard")
+	getData        = user.NewProc("GetClipboardData")
+	setData        = user.NewProc("SetClipboardData")
+	enumerate      = user.NewProc("EnumClipboardFormats")
+	emptyClipboard = user.NewProc("EmptyClipboard")
+	getSeq         = user.NewProc("GetClipboardSequenceNumber")
+	getOwner       = user.NewProc("GetClipboardOwner")
+	registerFormat = user.NewProc("RegisterClipboardFormatW")
+	errChanged     = errors.New("剪貼簿已變更，已取消貼上")
+	errFormat      = errors.New("無法備份目前的剪貼簿，請先複製一般文字")
+)
+
+const (
+	unicodeText = 13
+	maxBackup   = 32 << 20
+	maxText     = 2 << 20
+)
+
+func sequence() uintptr { n, _, _ := getSeq.Call(); return n }
+
+func withClipboard(hwnd uintptr, fn func() error) error {
+	for i := 0; i < 30; i++ {
+		if ok, _, _ := openClipboard.Call(hwnd); ok != 0 {
+			defer closeClipboard.Call()
+			return fn()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return errors.New("剪貼簿忙碌，請重試")
+}
+
+// HGLOBALs are owned by us until a successful SetClipboardData.
+type block struct{ format, handle uintptr }
+type snapshot []block
+
+func (s snapshot) free() {
+	for i, b := range s {
+		if b.handle != 0 {
+			globalFree.Call(b.handle)
+			s[i].handle = 0
+		}
+	}
+}
+func clone(format uintptr, data []byte) (block, error) {
+	h, _, _ := globalAlloc.Call(0x42, uintptr(len(data)))
+	if h == 0 {
+		return block{}, errFormat
+	}
+	ptr, _, _ := globalLock.Call(h)
+	if ptr == 0 {
+		globalFree.Call(h)
+		return block{}, errFormat
+	}
+	moveMemory.Call(ptr, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
+	globalUnlock.Call(h)
+	return block{format, h}, nil
+}
+func formats() []uintptr {
+	var result []uintptr
+	var id uintptr
+	for {
+		id, _, _ = enumerate.Call(id)
+		if id == 0 {
+			break
+		}
+		result = append(result, id)
+	}
+	return result
+}
+func readBlock(format uintptr, limit int, read func([]byte) error) error {
+	h, _, _ := getData.Call(format)
+	if h == 0 {
+		return errFormat
+	}
+	size, _, _ := globalSize.Call(h)
+	if size == 0 || size > uintptr(limit) {
+		return errFormat
+	}
+	p, _, _ := globalLock.Call(h)
+	if p == 0 {
+		return errFormat
+	}
+	defer globalUnlock.Call(h)
+	data := make([]byte, int(size))
+	moveMemory.Call(uintptr(unsafe.Pointer(&data[0])), p, size)
+	return read(data)
+}
+
+func backup(hwnd uintptr) (snapshot, uintptr, error) {
+	var result snapshot
+	var seq uintptr
+	err := withClipboard(hwnd, func() error {
+		left := maxBackup
+		var bitmap, dib bool
+		for _, id := range formats() {
+			switch id {
+			case 2:
+				bitmap = true
+				continue // Windows regenerates CF_BITMAP from a DIB.
+			case 8, 17:
+				dib = true
+			case 1, 7, 13, 15, 16: // Text, file lists and locale.
+			default:
+				if id < 0xc000 {
+					return errFormat
+				}
+			}
+			err := readBlock(id, left, func(data []byte) error {
+				b, err := clone(id, data)
+				if err == nil {
+					result = append(result, b)
+					left -= len(data)
+				}
+				return err
+			})
+			if err != nil {
+				return fmt.Errorf("%w (%d)", err, id)
+			}
+		}
+		if bitmap && !dib {
+			return errFormat
+		}
+		seq = sequence()
+		return nil
+	})
+	if err != nil {
+		result.free()
+	}
+	return result, seq, err
+}
+
+func (s snapshot) install() error {
+	if ok, _, _ := emptyClipboard.Call(); ok == 0 {
+		return errors.New("無法更新剪貼簿")
+	}
+	var err error
+	for i, b := range s {
+		if ok, _, _ := setData.Call(b.format, b.handle); ok != 0 {
+			s[i].handle = 0
+		} else {
+			err = errors.New("無法寫入部分剪貼簿格式")
+		}
+	}
+	return err
+}
+
+// Delay CF_UNICODETEXT until Windows asks for the paste. The window thread
+// services WM_RENDERFORMAT while the worker owns the rest of the transaction.
+type delivery struct {
+	text block
+	read chan uint32
+}
+
+var render struct {
+	sync.Mutex
+	pending *delivery
+}
+
+func (d *delivery) close() {
+	render.Lock()
+	defer render.Unlock()
+	if render.pending == d {
+		render.pending = nil
+	}
+	if d.text.handle != 0 {
+		globalFree.Call(d.text.handle)
+		d.text.handle = 0
+	}
+}
+
+// Caller has opened the clipboard. Offer an exclusion marker immediately,
+// but make the text available only when the recipient requests it.
+func (d *delivery) offer(s snapshot) error {
+	if ok, _, _ := emptyClipboard.Call(); ok == 0 {
+		return errors.New("無法更新剪貼簿")
+	}
+	render.Lock()
+	defer render.Unlock()
+	d.text = s[0]
+	s[0].handle = 0
+	render.pending = d
+	setData.Call(unicodeText, 0)
+	if ok, _, _ := user.NewProc("IsClipboardFormatAvailable").Call(unicodeText); ok == 0 {
+		return errors.New("無法提供貼上文字")
+	}
+	for i := 1; i < len(s); i++ {
+		if ok, _, _ := setData.Call(s[i].format, s[i].handle); ok != 0 {
+			s[i].handle = 0
+		}
+	}
+	return nil
+}
+
+func renderText(hwnd uintptr) {
+	render.Lock()
+	defer render.Unlock()
+	d := render.pending
+	if d == nil || d.text.handle == 0 {
+		return
+	}
+	if owner, _, _ := getOwner.Call(); owner != hwnd {
+		return
+	}
+	reader, _, _ := user.NewProc("GetOpenClipboardWindow").Call()
+	if ok, _, _ := setData.Call(unicodeText, d.text.handle); ok != 0 {
+		d.text.handle = 0
+		d.read <- pidOf(reader)
+	}
+}
+
+func (d *delivery) await(pid uint32) {
+	// Some readers open the clipboard without associating a window.
+	// Never treat a clipboard manager's read as the editor's receipt.
+	timer := time.NewTimer(280 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case reader := <-d.read:
+		if reader == pid {
+			trace("paste read by target")
+			return
+		}
+		<-timer.C
+	case <-timer.C:
+	}
+	trace("paste grace elapsed")
+}
+func utfBytes(text string) []byte {
+	units := utf16.Encode([]rune(text))
+	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(units))), 2*len(units))
+}
+func replacement(text string) (snapshot, error) {
+	b, err := clone(unicodeText, utfBytes(forClipboard(text)+"\x00"))
+	if err != nil {
+		return nil, err
+	}
+	s := snapshot{b}
+	// Ask the Windows clipboard service not to retain the temporary paste.
+	id, _, _ := registerFormat.Call(uintptr(unsafe.Pointer(wide("ExcludeClipboardContentFromMonitorProcessing"))))
+	if id != 0 {
+		if flag, e := clone(id, []byte{1, 0, 0, 0}); e == nil {
+			s = append(s, flag)
+		}
+	}
+	return s, nil
+}
+
+// Electron serializes custom MIME data in a Chromium pickle. Read only
+// metadata flags, never interpret HTML or JSON inside the copied text.
+type copyResult struct {
+	text                     string
+	emptySelection, multiple bool
+}
+
+func (c *copyResult) metadata(data []byte) {
+	for _, marker := range []struct {
+		s    string
+		flag *bool
+	}{
+		{"\"isFromEmptySelection\":true", &c.emptySelection},
+		{"\"multicursorText\":[", &c.multiple},
+		{"\"isBlock\":true", &c.multiple},
+	} {
+		if bytes.Contains(data, utfBytes(marker.s)) || bytes.Contains(data, []byte(marker.s)) {
+			*marker.flag = true
+		}
+	}
+}
+
+func copiedText(hwnd uintptr, target focus, seq *uintptr) (copyResult, error) {
+	var result copyResult
+	err := withClipboard(hwnd, func() error {
+		owner, _, _ := getOwner.Call()
+		if owner == 0 || pidOf(owner) != target.pid {
+			trace("other owner")
+			return errChanged
+		}
+		defer func() { *seq = sequence() }()
+		if target.code {
+			for _, name := range []string{"Chromium Web Custom MIME Data Format", "vscode-editor-data"} {
+				id, _, _ := registerFormat.Call(uintptr(unsafe.Pointer(wide(name))))
+				if id != 0 {
+					_ = readBlock(id, maxBackup, func(data []byte) error { result.metadata(data); return nil })
+				}
+			}
+		}
+		if result.multiple {
+			return errors.New("請只選取一個連續範圍")
+		}
+		if result.emptySelection {
+			trace("empty selection flag")
+			return nil
+		}
+		return readBlock(unicodeText, maxText, func(data []byte) error {
+			units := unsafe.Slice((*uint16)(unsafe.Pointer(&data[0])), len(data)/2)
+			for i, ch := range units {
+				if ch == 0 {
+					result.text = string(utf16.Decode(units[:i]))
+					if !bytes.Equal(utfBytes(result.text), data[:i*2]) {
+						return errors.New("文字格式不完整，已取消轉換")
+					}
+					return nil
+				}
+			}
+			return errFormat
+		})
+	})
+	return result, err
+}

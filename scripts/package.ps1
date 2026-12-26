@@ -1,24 +1,22 @@
-# Builds InstCC and packs it for release into dist/release:
-# a zip with the executable and the license files, and its SHA-256 checksum.
-param([Parameter(Mandatory)][string]$Version)
-
+# Builds InstCC for release into dist/release: the executable, its SHA-256
+# checksum, and the license texts that must accompany it.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path $PSScriptRoot)
 
 $release = 'dist/release'
-$stage = 'dist/stage'
-Remove-Item $release, $stage -Recurse -Force -ErrorAction Ignore
-New-Item -ItemType Directory $release, "$stage/dictionary" | Out-Null
+Remove-Item $release -Recurse -Force -ErrorAction Ignore
+New-Item -ItemType Directory $release | Out-Null
 
 $env:GOOS = 'windows'
 $env:GOARCH = 'amd64'
-go build -trimpath -ldflags='-s -w -H=windowsgui' -o "$stage/InstCC.exe" .
-Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $stage
-Copy-Item dictionary/LICENSE "$stage/dictionary"
+go build -trimpath -ldflags='-s -w -H=windowsgui' -o "$release/InstCC.exe" .
 
-$zip = "$release/InstCC-$Version-windows-x64.zip"
-Compress-Archive "$stage/*" $zip
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-"$hash  $(Split-Path $zip -Leaf)`n" | Set-Content "$zip.sha256" -NoNewline
+$hash = (Get-FileHash "$release/InstCC.exe" -Algorithm SHA256).Hash.ToLower()
+"$hash  InstCC.exe`n" | Set-Content "$release/InstCC.exe.sha256" -NoNewline
+
+$separator = "`n" + '=' * 80 + "`n"
+$texts = 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'dictionary/LICENSE' | ForEach-Object { "$_`n`n" + (Get-Content $_ -Raw) }
+$texts -join $separator | Set-Content "$release/LICENSES.txt" -NoNewline
+
 Get-ChildItem $release | Select-Object Name, Length

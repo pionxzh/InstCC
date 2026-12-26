@@ -15,14 +15,14 @@ go build -trimpath -ldflags="-s -w -H=windowsgui" -o InstCC.exe .
 
 ## 發布
 
-推送到 `main` 和開 PR 時，CI 會檢查格式、執行測試並試打包。推送 `v` 開頭的 tag 時，`release.yml` 會編譯並建立 GitHub Release，附上 zip 和 SHA-256 檔。
+推送到 `main` 和開 PR 時，CI 會檢查格式、執行測試並試打包。推送 `v` 開頭的 tag 時，`release.yml` 會編譯並建立 GitHub Release，附上 `InstCC.exe`、SHA-256 檔和授權聲明 `LICENSES.txt`。
 
 ```powershell
 git tag v1.0.0
 git push origin v1.0.0
 ```
 
-本機可以用 `scripts/package.ps1 -Version test` 產生同樣的檔案，輸出在 `dist/release/`。
+本機可以用 `scripts/package.ps1` 產生同樣的檔案，輸出在 `dist/release/`。
 
 ## 開機啟動
 

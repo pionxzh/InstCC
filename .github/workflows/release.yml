@@ -17,7 +17,7 @@ jobs:
           go-version: stable
       - run: go mod verify
       - run: go test ./...
-      - run: ./scripts/package.ps1 -Version $env:GITHUB_REF_NAME
+      - run: ./scripts/package.ps1
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Check formatting
+        run: |
+          $files = gofmt -l .
+          if ($files) { $files; exit 1 }
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go test ./...
+      - run: ./scripts/package.ps1 -Version ci

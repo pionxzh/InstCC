@@ -16,6 +16,19 @@ import (
 func isolatedClipboard(t *testing.T) uintptr {
 	t.Helper()
 	runtime.LockOSThread() // Never unlocked: the thread stays bound to the private desktop.
+	// Windows gives every unnamed station of a sign-in session the same name,
+	// so test processes running at the same time share one. Take turns.
+	turn, err := windows.CreateMutex(nil, false, wide(`Local\InstCC.TestClipboard`))
+	if turn == 0 {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(turn) })
+	switch state, err := windows.WaitForSingleObject(turn, 30_000); state {
+	case windows.WAIT_OBJECT_0, windows.WAIT_ABANDONED:
+	default:
+		t.Fatalf("another test is using the clipboard: %v", err)
+	}
+	t.Cleanup(func() { windows.ReleaseMutex(turn) })
 	getStation := user.NewProc("GetProcessWindowStation")
 	setStation := user.NewProc("SetProcessWindowStation")
 	const allAccess = 0x10000000 // GENERIC_ALL

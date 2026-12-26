@@ -31,12 +31,12 @@ var (
 	getOwner       = user.NewProc("GetClipboardOwner")
 	registerFormat = user.NewProc("RegisterClipboardFormatW")
 	errChanged     = errors.New("剪貼簿已變更，已取消貼上")
-	errFormat      = errors.New("無法備份目前的剪貼簿，請先複製一般文字")
+	errFormat      = errors.New("無法讀取剪貼簿內容")
 )
 
 const (
 	unicodeText = 13
-	maxBackup   = 32 << 20
+	maxBackup   = 64 << 20
 	maxText     = 2 << 20
 )
 
@@ -110,23 +110,30 @@ func readBlock(format uintptr, limit int, read func([]byte) error) error {
 	return read(data)
 }
 
+// backup saves what it can. A format that can't be saved is dropped rather than
+// blocking the conversion, so the snapshot may be partial or empty. Installing
+// an empty snapshot clears the clipboard.
 func backup(hwnd uintptr) (snapshot, uintptr, error) {
 	var result snapshot
 	var seq uintptr
 	err := withClipboard(hwnd, func() error {
 		left := maxBackup
-		var bitmap, dib bool
+		var image bool
 		for _, id := range formats() {
 			switch id {
+			case 1, 7, 13, 15, 16: // Text, file lists and locale.
 			case 2:
-				bitmap = true
 				continue // Windows regenerates CF_BITMAP from a DIB.
 			case 8, 17:
-				dib = true
-			case 1, 7, 13, 15, 16: // Text, file lists and locale.
+				// Windows derives each DIB version from the other. The
+				// source's own version is enumerated first.
+				if image {
+					continue
+				}
 			default:
 				if id < 0xc000 {
-					return errFormat
+					dropped(id)
+					continue
 				}
 			}
 			err := readBlock(id, left, func(data []byte) error {
@@ -138,11 +145,10 @@ func backup(hwnd uintptr) (snapshot, uintptr, error) {
 				return err
 			})
 			if err != nil {
-				return fmt.Errorf("%w (%d)", err, id)
+				dropped(id)
+			} else if id == 8 || id == 17 {
+				image = true
 			}
-		}
-		if bitmap && !dib {
-			return errFormat
 		}
 		seq = sequence()
 		return nil
@@ -151,6 +157,12 @@ func backup(hwnd uintptr) (snapshot, uintptr, error) {
 		result.free()
 	}
 	return result, seq, err
+}
+
+func dropped(format uintptr) {
+	if *debug {
+		trace(fmt.Sprintf("clipboard format %d not saved", format))
+	}
 }
 
 func (s snapshot) install() error {
